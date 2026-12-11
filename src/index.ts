@@ -11,5 +11,5 @@ export type { IsolateLibrary } from './libraries';
 export { commonJsLibrary, fileLibrary, librariesSource } from './libraries';
 export type { Sandbox, SandboxOptions } from './sandbox';
 export { createSandbox } from './sandbox';
-export type { EgressOptions, PoolOptions, RunOptions, WorkerOptions } from './pool';
+export type { EgressOptions, PoolObserver, PoolOptions, PoolState, RetireReason, RunOptions, WorkerOptions } from './pool';
 export { IsolatePool, poolWorkerData } from './pool';

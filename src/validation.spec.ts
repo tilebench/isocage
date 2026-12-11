@@ -24,6 +24,47 @@ describe('isocage: options', () => {
     expect(() => poolWorkerData({ egress: { allow: '127.0.0.1' as unknown as string[] } })).toThrow(/must be an array/);
   });
 
+  it('takes egress.allowRanges only as an array of ranges', () => {
+    expect(() => poolWorkerData({ egress: { allowRanges: '10.0.0.0/8' as unknown as [] } })).toThrow(/allowRanges must be an array/);
+    expect(() => new IsolatePool({ egress: { allowRanges: {} as unknown as [] } })).toThrow(/allowRanges must be an array/);
+    expect(() => poolWorkerData({ egress: { allowRanges: [['10.0.0.0', 8, 'ipv4'], ['::1', 128, 'ipv6']] } })).not.toThrow();
+    expect(() => poolWorkerData({ egress: { allowRanges: [] } })).not.toThrow();
+  });
+
+  it.each([
+    ['a string', '10.0.0.0/8'],
+    ['a pair', ['10.0.0.0', 8]],
+    ['an address that is not one', ['not an address', 8, 'ipv4']],
+    ['a prefix that is too long', ['10.0.0.0', 33, 'ipv4']],
+    ['a prefix that is not a number', ['10.0.0.0', '8', 'ipv4']],
+    ['an unknown family', ['10.0.0.0', 8, 'ipv5']],
+    ['an address of the other family', ['10.0.0.0', 8, 'ipv6']],
+    ['a missing family', ['::1', 128]],
+  ])('refuses an allowed range that is %s', (_what, range) => {
+    const egress = { allowRanges: [range as never] };
+    expect(() => poolWorkerData({ egress })).toThrow(/is not an \[address, prefix, family\] range/);
+    expect(() => new IsolatePool({ egress })).toThrow(/is not an \[address, prefix, family\] range/);
+  });
+
+  it.each([
+    ['a function', () => undefined],
+    ['a string', 'observer'],
+    ['null', null],
+    ['an array', []],
+  ])('refuses an observer that is %s', (_what, observer) => {
+    expect(() => new IsolatePool({ observer: observer as never })).toThrow(/observer must be an object/);
+  });
+
+  it.each(['retired', 'waited', 'state'])('refuses an observer whose %s is not a function', (member) => {
+    expect(() => new IsolatePool({ observer: { [member]: 'count' } as never })).toThrow(new RegExp(`${member} must be a function`));
+  });
+
+  it('takes an observer with any of its members, or none', () => {
+    expect(() => new IsolatePool({ observer: {} })).not.toThrow();
+    expect(() => new IsolatePool({ observer: { retired: () => undefined } })).not.toThrow();
+    expect(() => new IsolatePool({ observer: undefined })).not.toThrow();
+  });
+
   it('refuses two libraries of one name', () => {
     const library = { name: 'twin', factory: 'function (module) { module.exports = 1; }' };
     expect(() => poolWorkerData({ libraries: [library, library] })).toThrow(/Two libraries are named twin/);

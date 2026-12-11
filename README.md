@@ -103,8 +103,33 @@ script's error, or when it runs past `timeout`. `onConsole(level, args)` receive
 Pool options: `size` (default 4, a whole number of at least 1), `memoryMb` (128), `maxRuns` (200: a worker is
 replaced after that many runs), `idleMs` (five minutes: an idle worker is closed), `setupAllowance` (5000 ms: added
 to a run's timeout before a worker that never answers is terminated), `closeGraceMs`, `libraries`, `egress`,
-`worker` and `workerData`. A worker that ended a run with an error, a timeout, or calls still pending is discarded:
-a script's leftovers never reach the next one.
+`observer`, `worker` and `workerData`. A worker that ended a run with an error, a timeout, or calls still pending is
+discarded: a script's leftovers never reach the next one.
+
+### Watching a pool
+
+Give `observer` to count what the pool does with the metrics library you use. Each member is optional and is called
+synchronously; one that throws is ignored, and never reaches a run.
+
+```js
+new IsolatePool({
+  observer: {
+    retired: (reason) => retirements.inc({ reason }),
+    waited: (ms) => waitTime.observe(ms),
+    state: ({ busy, idle, waiting }) => { /* set your gauges */ },
+  },
+});
+```
+
+- `retired(reason)`: a worker was retired. `reason` is `'pending'` (the run left calls pending), `'error'` (the script
+  threw), `'timeout'` (the script ran past its time, or the worker never answered), `'crash'` (the worker errored or
+  exited), `'max_runs'` (it did its last run), `'idle'` (it sat idle for `idleMs`) or `'closed'` (the pool was closed).
+- `waited(ms)`: a run that found every worker busy has got one, after `ms` milliseconds. A run that did not wait is
+  not reported.
+- `state({ busy, idle, waiting })`: the counts changed. `busy` workers are running a script or about to, `idle` ones
+  are free, and `waiting` runs are queued for a worker.
+
+An `observer` that is not an object, or a member that is not a function, is refused when the pool is made.
 
 ### Host functions
 
@@ -150,6 +175,7 @@ const { IsolatePool, DEFAULT_BLOCKED_RANGES } = require('@tilebench/isocage');
 
 new IsolatePool({ egress: {} }); // refuses DEFAULT_BLOCKED_RANGES
 new IsolatePool({ egress: { allow: ['10.0.0.5'] } }); // and lets this address through
+new IsolatePool({ egress: { allowRanges: [['10.1.0.0', 16, 'ipv4']] } }); // and every address in this range
 new IsolatePool({ egress: { ranges: [...DEFAULT_BLOCKED_RANGES, ['203.0.113.0', 24, 'ipv4']] } });
 ```
 
@@ -157,6 +183,12 @@ The default ranges are the unspecified, private, shared, loopback, link-local (c
 multicast IPv4 ranges and the unspecified, loopback, NAT64, unique-local, link-local and multicast IPv6 ones; IPv4
 written as IPv6 (`::ffff:127.0.0.1`) is checked as IPv4. A list you give replaces the default, and an empty list
 refuses every address.
+
+`allow` and `allowRanges` open a hole in the guard: an address, or a range, that a script may reach although a blocked
+range holds it. `allowRanges` takes `[address, prefix, family]` entries like `ranges` does, and is checked on the
+address a name resolves to, on every hop, so a redirect to an address outside the ranges is still refused. It does not
+widen the blocked ranges themselves: an address in no blocked range needs no entry. `allowRanges` that is not an array
+of well-formed ranges is refused when the pool is made.
 
 ## Threat model
 

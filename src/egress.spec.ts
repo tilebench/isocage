@@ -18,7 +18,9 @@ describe('isocage: egress', () => {
     // Required here, the runtime has no workerData and so no list (it refuses every address); a pool's worker is given one.
     runtime.internals.useInternalRanges(DEFAULT_BLOCKED_RANGES);
     server = createServer((incoming, response) => {
-      if (incoming.url === '/away') {
+      if (incoming.url === '/metadata') {
+        response.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data/' }).end();
+      } else if (incoming.url === '/away') {
         response.writeHead(302, { location: `http://127.0.0.2:${port}/` }).end();
       } else if (incoming.url === '/slow') {
         setTimeout(() => response.writeHead(200).end(), 1000);
@@ -183,6 +185,22 @@ describe('isocage: egress', () => {
       }
     });
 
+    it("let an allowed range through, in the worker's check for scripts", async () => {
+      const probe = (options: PoolOptions) =>
+        new Promise<boolean[]>((resolve, reject) => {
+          const started = new Worker(
+            `const { parentPort } = require('worker_threads');
+             const runtime = require(${JSON.stringify(join(__dirname, 'worker-runtime.js'))});
+             parentPort.postMessage(['10.1.2.3', '10.2.0.1', '::ffff:10.1.2.3', 'fd00:1::1', '192.168.1.1', '8.8.8.8'].map(runtime.internals.isInternalForScripts));`,
+            { eval: true, workerData: poolWorkerData(options) },
+          );
+          started.once('message', (answer) => resolve(answer)).once('error', reject);
+          started.once('message', () => started.terminate());
+        });
+      expect(await probe({ egress: { allowRanges: [['10.1.0.0', 16, 'ipv4']] } })).toEqual([false, true, false, true, true, false]);
+      expect(await probe({ egress: {} })).toEqual([true, true, true, true, true, false]);
+    });
+
     it("are a pool's worker's: the defaults, the pool's own, or with an empty list every address", async () => {
       const probe = (options: PoolOptions) =>
         new Promise<boolean[]>((resolve, reject) => {
@@ -223,6 +241,22 @@ describe('isocage: egress', () => {
       const allowed = await run({ egress: { allow: ['127.0.0.1'] } }, script);
       expect(allowed[`http://127.0.0.1:${port}/`]).toBe(201);
       expect(allowed['http://169.254.169.254/latest/meta-data/']).toBe('EINTERNALADDRESS');
+    });
+
+    it('reaches an address in a range the pool allows, and still refuses the rest, a redirect from it, a name that resolves to it and IPv4 written as IPv6', async () => {
+      const urls = [`http://127.0.0.1:${port}/`, `http://localhost:${port}/`, `http://127.0.0.1:${port}/metadata`, 'http://169.254.169.254/latest/meta-data/', `http://[::ffff:127.0.0.1]:${port}/`];
+      const script = `const http = require('axios');
+        for (const url of ${JSON.stringify(urls)}) {
+          try { variables[url] = (await http.get(url)).status } catch (e) { variables[url] = e.message }
+        }`;
+      const reached = (variables: Record<string, unknown>) => urls.map((url) => variables[url]);
+      const refused = expect.stringMatching(/is an internal address/);
+      // No range, or one that holds none of them: everything is refused.
+      expect(reached(await run({ egress: {} }, script))).toEqual(Array(5).fill(refused));
+      expect(reached(await run({ egress: { allowRanges: [['10.0.0.0', 8, 'ipv4']] } }, script))).toEqual(Array(5).fill(refused));
+      // Loopback listed: it, its name and its IPv6 spelling are reached; the redirect from it to the metadata address, and that address, are not.
+      const loopback = reached(await run({ egress: { allowRanges: [['127.0.0.0', 8, 'ipv4'], ['::1', 128, 'ipv6']] } }, script));
+      expect(loopback).toEqual([201, 201, refused, refused, 201]);
     });
 
     it('gives the client by the name the pool says, and none without egress', async () => {

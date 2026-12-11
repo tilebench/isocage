@@ -56,7 +56,17 @@ useInternalRanges(options.egress?.ranges);
 
 /** Addresses the pool lets a script reach although they are blocked (`egress.allow`). */
 const allowed = options.egress?.allow ?? [];
-const isInternalForScripts = (address) => !allowed.includes(address) && isInternalAddress(address);
+
+/** Ranges the pool lets a script reach although they are blocked (`egress.allowRanges`, `[address, prefix, family]`). */
+const allowedRanges = new net.BlockList();
+for (const [address, prefix, family] of options.egress?.allowRanges ?? []) {
+  allowedRanges.addSubnet(address, prefix, family);
+}
+
+const isInternalForScripts = (address) =>
+  !allowed.includes(address) &&
+  !allowedRanges.check(address, net.isIPv6(address) ? 'ipv6' : 'ipv4') &&
+  isInternalAddress(address);
 
 function refusal(host, address) {
   const error = new Error(
@@ -426,13 +436,13 @@ async function run(ivm, host, shapes, { runId, script, context, data, timeout })
     );
     message = { type: 'result', runId, data: JSON.parse(result) };
   } catch (error) {
+    const timeoutReached = timedOut || isolateTimedOut(error, begun, timeout);
     message = {
       type: 'error',
       runId,
-      message:
-        timedOut || isolateTimedOut(error, begun, timeout)
-          ? `Script execution timed out after ${timeout}ms`
-          : error?.message ?? String(error),
+      message: timeoutReached ? `Script execution timed out after ${timeout}ms` : error?.message ?? String(error),
+      // The pool counts it as a timeout, not an error.
+      timedOut: timeoutReached,
     };
   } finally {
     clearTimeout(deadline);
@@ -529,5 +539,5 @@ module.exports = {
   bareHost,
   isInternalAddress,
   // Not API: for isocage's own specs, and free to change in any release.
-  internals: { useInternalRanges, httpRequest, runs, hostCall, checkModules },
+  internals: { useInternalRanges, isInternalForScripts, httpRequest, runs, hostCall, checkModules },
 };
