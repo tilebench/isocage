@@ -6,6 +6,8 @@ the threat model is a minor version.
 
 ## [Unreleased]
 
+- A package library's module keys use `/` on every platform, so `commonJsLibrary` loads its files on Windows.
+
 ## [0.1.0]
 
 First release.

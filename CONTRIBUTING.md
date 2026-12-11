@@ -33,7 +33,8 @@ Signed-off-by: Your Name <you@example.com>
 ```
 
 The name and address must match the commit's author. A pull request with a commit that lacks the line fails the DCO
-check; fix it with `git commit --amend -s` (or `git rebase --signoff` for several) and push again.
+check; fix it with `git commit --amend -s` (or `git rebase --signoff` for several) and push again. The check skips
+pull requests that Dependabot opens.
 
 ## Pull requests
 

@@ -8,6 +8,8 @@ permissions: {}
 jobs:
   dco:
     name: Signed-off-by on every commit
+    # Dependabot's commits carry no sign-off. The pull request's author is set by GitHub, not by the branch name.
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     permissions:
       contents: read

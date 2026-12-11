@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { readdirSync, readFileSync } from 'fs';
-import { join, relative } from 'path';
+import path from 'path';
+import { join } from 'path';
 
 /**
  * A library code inside an isolate may use. There is no Node there, so a library is evaluated from its source:
@@ -25,9 +26,14 @@ export function fileLibrary(name: string, path: string): IsolateLibrary {
  */
 export function commonJsLibrary(name: string, root: string, entry = 'index.js'): IsolateLibrary {
   const files = listJs(root).map(
-    (file) => `${JSON.stringify(relative(root, file))}: function (exports, require, module) {\n${readFileSync(file, 'utf8')}\n}`,
+    (file) => `${JSON.stringify(moduleKey(root, file))}: function (exports, require, module) {\n${readFileSync(file, 'utf8')}\n}`,
   );
   return { name, factory: `function (module) {\n  module.exports = commonJs({ ${files.join(',\n')} }, ${JSON.stringify(entry)});\n}` };
+}
+
+/** A file's key in a package: its path under `root`, always with `/`, which is what the isolate's `require` splits on. */
+export function moduleKey(root: string, file: string, api: Pick<typeof path, 'relative' | 'sep'> = path): string {
+  return api.relative(root, file).split(api.sep).join('/');
 }
 
 const built = new WeakMap<readonly IsolateLibrary[], string>();
