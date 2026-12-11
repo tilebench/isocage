@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { join } from 'path';
 import { Worker } from 'worker_threads';
-import { IsolateLibrary, IsolatePool, PoolOptions, poolWorkerData } from './index';
+import { IsolateLibrary, IsolatePool, PoolObserver, PoolOptions, PoolState, poolWorkerData, RetireReason } from './index';
 
 // Plain JavaScript: the worker's runtime, and what it exports to test.
 const runtime = require('./worker-runtime.js');
@@ -318,6 +318,107 @@ describe('isocage: IsolatePool', () => {
       await pool.close();
       expect(await exit).toBe(1);
       expect(Date.now() - started).toBeGreaterThanOrEqual(150);
+    });
+  });
+
+  describe('observed', () => {
+    /** What an observer was told, in order. */
+    const recorder = () => {
+      const retired: RetireReason[] = [];
+      const waits: number[] = [];
+      const states: PoolState[] = [];
+      const observer: PoolObserver = {
+        retired: (reason) => retired.push(reason),
+        waited: (ms) => waits.push(ms),
+        state: (state) => states.push(state),
+      };
+      return { observer, retired, waits, states };
+    };
+
+    it.each([
+      ['pending', 'a run that left work pending', `require('host').slow(300);`],
+      ['error', 'a script that threw', `throw new Error('nope')`],
+      ['timeout', 'a script that ran past its time', 'while (true) {}'],
+    ])('counts the retirement for %s: %s', async (reason, _what, script) => {
+      const { observer, retired } = recorder();
+      const pool = poolOf({ observer });
+      await runIn(pool, script, {}, 200).catch(() => undefined);
+      expect(retired).toEqual([reason]);
+    });
+
+    it('counts a worker that does not answer as a timeout', async () => {
+      const { observer, retired } = recorder();
+      const pool = poolOf({ observer, setupAllowance: 100 }) as TestPool;
+      pool.next.push(() => new Worker('require("worker_threads").parentPort.on("message", () => {})', { eval: true }));
+      await expect(runIn(pool, '', {}, 200)).rejects.toThrow('did not answer');
+      expect(retired).toEqual(['timeout']);
+    });
+
+    it('counts a worker that exits as a crash, in a run and idle', async () => {
+      const { observer, retired } = recorder();
+      const pool = poolOf({ observer }) as TestPool;
+      const running = runIn(pool, 'await new Promise((resolve) => setTimeout(resolve, 5000));');
+      await sleep(300);
+      await pool.started[0].terminate();
+      await expect(running).rejects.toThrow('Worker exited');
+      expect(retired).toEqual(['crash']);
+      await runIn(pool, '');
+      await pool.started[1].terminate();
+      await sleep(100);
+      expect(retired).toEqual(['crash', 'crash']);
+    });
+
+    it('counts a worker that did its last run, one idle too long, and those a close ends', async () => {
+      const { observer, retired } = recorder();
+      const pool = poolOf({ observer, maxRuns: 2, idleMs: 200 });
+      await runIn(pool, '');
+      expect(retired).toEqual([]);
+      await runIn(pool, '');
+      expect(retired).toEqual(['max_runs']);
+      await runIn(pool, '');
+      await sleep(500);
+      expect(retired).toEqual(['max_runs', 'idle']);
+      await runIn(pool, '');
+      await pool.close();
+      expect(retired).toEqual(['max_runs', 'idle', 'closed']);
+    });
+
+    it('reports how long a run waited for a busy pool, and none that did not', async () => {
+      const { observer, waits } = recorder();
+      const pool = poolOf({ observer });
+      await runIn(pool, '');
+      expect(waits).toEqual([]);
+      const first = runIn(pool, 'await new Promise((resolve) => setTimeout(resolve, 400));');
+      await sleep(50);
+      await Promise.all([first, runIn(pool, '')]);
+      expect(waits).toHaveLength(1);
+      expect(waits[0]).toBeGreaterThanOrEqual(250);
+      expect(waits[0]).toBeLessThan(5000);
+    });
+
+    it('reports busy, idle and waiting as they change', async () => {
+      const { observer, states } = recorder();
+      const pool = poolOf({ observer });
+      const first = runIn(pool, 'await new Promise((resolve) => setTimeout(resolve, 300));');
+      const second = runIn(pool, '');
+      expect(states.at(-1)).toEqual({ busy: 1, idle: 0, waiting: 1 });
+      await Promise.all([first, second]);
+      expect(states.at(-1)).toEqual({ busy: 0, idle: 1, waiting: 0 });
+      expect(states.some((state) => state.busy === 1 && state.waiting === 0)).toBe(true);
+      await pool.close();
+      expect(states.at(-1)).toEqual({ busy: 0, idle: 0, waiting: 0 });
+    });
+
+    it('is not troubled by an observer that throws', async () => {
+      const boom = () => {
+        throw new Error('observer broke');
+      };
+      const pool = poolOf({ observer: { retired: boom, waited: boom, state: boom } });
+      const first = runIn(pool, "throw new Error('nope')");
+      const waiting = runIn(pool, 'variables.ok = true;', { variables: {} });
+      await expect(first).rejects.toThrow(/^nope$/);
+      expect(await waiting).toEqual({ variables: { ok: true } });
+      await expect(pool.close()).resolves.toBeUndefined();
     });
   });
 });
