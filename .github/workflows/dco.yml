@@ -1,0 +1,32 @@
+name: DCO
+
+on:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  dco:
+    name: Signed-off-by on every commit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the pull request's commits
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          failed=0
+          for commit in $(git rev-list --no-merges "$BASE..$HEAD"); do
+            author=$(git log -1 --format='%an <%ae>' "$commit")
+            if ! git log -1 --format=%B "$commit" | grep -qxF "Signed-off-by: $author"; then
+              echo "::error::Commit $commit has no 'Signed-off-by: $author' line. Amend it with git commit -s (see CONTRIBUTING.md)."
+              failed=1
+            fi
+          done
+          exit $failed

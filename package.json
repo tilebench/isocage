@@ -1,0 +1,65 @@
+{
+  "name": "@tilebench/isocage",
+  "version": "0.1.0",
+  "description": "Run untrusted JavaScript in isolated-vm: a fresh context per expression, a fresh isolate per script, on a pool of worker threads, with an opt-in HTTP client that refuses internal addresses.",
+  "keywords": ["sandbox", "isolated-vm", "vm2", "untrusted-code", "javascript", "worker-threads"],
+  "license": "Apache-2.0",
+  "author": "Tilebench",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tilebench/isocage.git"
+  },
+  "bugs": {
+    "url": "https://github.com/tilebench/isocage/issues"
+  },
+  "homepage": "https://github.com/tilebench/isocage#readme",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./worker.js": "./dist/worker.js",
+    "./worker-runtime": "./dist/worker-runtime.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=24"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node scripts/build.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --no-node-snapshot ./node_modules/jest/bin/jest.js",
+    "licenses": "node scripts/check-licenses.js",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "isolated-vm": "^7.0.1"
+  },
+  "peerDependencies": {
+    "axios": "^1.0.0"
+  },
+  "peerDependenciesMeta": {
+    "axios": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/jest": "^30.0.0",
+    "@types/node": "^24.0.0",
+    "axios": "^1.22.0",
+    "jest": "^30.5.2",
+    "ts-jest": "^29.4.15",
+    "typescript": "~6.0.3"
+  }
+}

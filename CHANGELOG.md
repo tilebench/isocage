@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
+follows [semantic versioning](https://semver.org/): until 1.0.0, a change to a default limit, the blocked ranges or
+the threat model is a minor version.
+
+## [Unreleased]
+
+## [0.1.0]
+
+First release.
+
+- `createSandbox`: one isolate with a memory cap, a fresh context for each expression, the context copied in and the
+  value copied out, a new isolate after one ran out of memory; the libraries an expression may reach are an option.
+- `IsolatePool`: scripts on pooled worker threads, each in a fresh isolate; a worker is replaced after `maxRuns`,
+  closed after `idleMs`, discarded when calls are still pending at the end of a run, and terminated at the run's
+  timeout plus `setupAllowance`.
+- A host-function bridge: a host module names the functions a script may call; arguments and results are copied, and
+  a call that arrives after its run ended is refused.
+- An opt-in HTTP client for scripts (the egress guard) that refuses loopback, private, link-local and reserved
+  addresses, IPv4 written as IPv6 included, on every redirect; the ranges are the caller's to change.
+- Options are checked when given: a pool size below 1 or not whole, a timeout that is not a positive number, two
+  libraries or modules of one name, a host module with no `functions` array, a path that a longer one shadows, a
+  function the target lacks, and `egress.allow` that is not an array.
+- `@tilebench/isocage/worker-runtime`, the file a host module's worker entry requires to call `serve(setup)`.

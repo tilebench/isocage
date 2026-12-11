@@ -1,0 +1,23 @@
+name: Bug report
+description: Something does not work as documented. For a sandbox escape, use the private report in SECURITY.md instead.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Smallest code that shows it
+      render: javascript
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: isocage, isolated-vm and Node versions, and the platform
+    validations:
+      required: true

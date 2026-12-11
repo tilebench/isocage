@@ -1,0 +1,7 @@
+isocage
+Copyright 2026 Tilebench
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It depends on isolated-vm (https://github.com/laverdet/isolated-vm), licensed under the ISC licence. isocage
+does not include its code; it is installed beside isocage as a dependency.
