@@ -1,6 +1,6 @@
 {
   "name": "@tilebench/isocage",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Run untrusted JavaScript in isolated-vm: a fresh context per expression, a fresh isolate per script, on a pool of worker threads, with an opt-in HTTP client that refuses internal addresses.",
   "keywords": ["sandbox", "isolated-vm", "vm2", "untrusted-code", "javascript", "worker-threads"],
   "license": "Apache-2.0",
