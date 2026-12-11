@@ -6,12 +6,16 @@ the threat model is a minor version.
 
 ## [Unreleased]
 
-- A package library's module keys use `/` on every platform, so `commonJsLibrary` loads its files on Windows.
+## [0.1.1]
+
+No change to the code. The first release made by the release workflow, so the package carries npm's
+provenance for its build.
 
 ## [0.1.0]
 
 First release.
 
+- A package library's module keys use `/` on every platform, so `commonJsLibrary` loads its files on Windows.
 - `createSandbox`: one isolate with a memory cap, a fresh context for each expression, the context copied in and the
   value copied out, a new isolate after one ran out of memory; the libraries an expression may reach are an option.
 - `IsolatePool`: scripts on pooled worker threads, each in a fresh isolate; a worker is replaced after `maxRuns`,
