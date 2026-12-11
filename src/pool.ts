@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { BlockList } from 'net';
 import { join } from 'path';
 import { Worker } from 'worker_threads';
 import {
@@ -19,6 +20,8 @@ export interface EgressOptions {
   ranges?: readonly AddressRange[];
   /** Addresses it may reach although a range blocks them. */
   allow?: readonly string[];
+  /** Ranges it may reach although a range blocks them: an address in one is let through, whatever else blocks it. */
+  allowRanges?: readonly AddressRange[];
   /** The name a script requires it by: an axios-like client (`get`, `post`, `request`...). */
   module?: string;
 }
@@ -39,7 +42,32 @@ export interface WorkerOptions {
   workerData?: Record<string, unknown>;
 }
 
+/** Why a worker was retired: it left work pending, its script failed, ran too long, or its worker crashed; it did its last run, sat idle, or the pool was closed. */
+export type RetireReason = 'pending' | 'error' | 'timeout' | 'crash' | 'max_runs' | 'idle' | 'closed';
+
+/** How many of a pool's workers are running a script or about to (`busy`), are free (`idle`), and how many runs wait for one (`waiting`). */
+export interface PoolState {
+  busy: number;
+  idle: number;
+  waiting: number;
+}
+
+/**
+ * What a pool reports to whoever watches it, so that a host can count it with the metrics library it uses. Every
+ * method is optional and is called synchronously; one that throws is ignored, and never reaches a run.
+ */
+export interface PoolObserver {
+  /** A worker was retired, for `reason`. */
+  retired?(reason: RetireReason): void;
+  /** A run that found every worker busy has got one, after `ms` milliseconds. */
+  waited?(ms: number): void;
+  /** The counts changed. */
+  state?(state: PoolState): void;
+}
+
 export interface PoolOptions extends WorkerOptions {
+  /** Told of retirements, waits and the counts; see `PoolObserver`. */
+  observer?: PoolObserver;
   /** How many scripts run at once, each on a worker of its own. */
   size?: number;
   /** A worker is replaced after this many runs. */
@@ -66,6 +94,9 @@ export function poolWorkerData(options: WorkerOptions = {}): Record<string, unkn
   if (egress && egress.allow !== undefined && !Array.isArray(egress.allow)) {
     throw new TypeError('egress.allow must be an array of addresses');
   }
+  if (egress && egress.allowRanges !== undefined) {
+    checkRanges(egress.allowRanges);
+  }
   const names = new Set<string>();
   for (const { name } of options.libraries ?? []) {
     if (names.has(name)) {
@@ -82,10 +113,45 @@ export function poolWorkerData(options: WorkerOptions = {}): Record<string, unkn
       egress: egress && {
         ranges: egress.ranges ?? DEFAULT_BLOCKED_RANGES,
         allow: egress.allow ?? [],
+        allowRanges: egress.allowRanges ?? [],
         module: egress.module ?? 'axios',
       },
     },
   };
+}
+
+/** `egress.allowRanges` must be an array of `[address, prefix, family]`, each of which `net.BlockList` takes. */
+function checkRanges(ranges: unknown): void {
+  if (!Array.isArray(ranges)) {
+    throw new TypeError('egress.allowRanges must be an array of [address, prefix, family] ranges');
+  }
+  const list = new BlockList();
+  for (const range of ranges) {
+    try {
+      if (!Array.isArray(range) || range.length !== 3 || (range[2] !== 'ipv4' && range[2] !== 'ipv6')) {
+        throw new TypeError('Not a range');
+      }
+      list.addSubnet(range[0], range[1], range[2]);
+    } catch {
+      throw new TypeError(`egress.allowRanges holds ${JSON.stringify(range)}, which is not an [address, prefix, family] range`);
+    }
+  }
+}
+
+/** An observer is an object whose `retired`, `waited` and `state`, when given, are functions. */
+function checkObserver(observer: unknown): void {
+  if (observer === undefined) {
+    return;
+  }
+  if (typeof observer !== 'object' || observer === null || Array.isArray(observer)) {
+    throw new TypeError('The pool\'s observer must be an object');
+  }
+  for (const name of ['retired', 'waited', 'state']) {
+    const member = (observer as Record<string, unknown>)[name];
+    if (member !== undefined && typeof member !== 'function') {
+      throw new TypeError(`The observer's ${name} must be a function`);
+    }
+  }
 }
 
 interface CurrentRun {
@@ -102,6 +168,8 @@ interface Slot {
   current?: CurrentRun;
   idleTimer?: NodeJS.Timeout;
 }
+
+type Outcome = { data?: unknown; error?: Error; reason?: RetireReason };
 
 interface Waiter {
   resolve: (slot: Slot) => void;
@@ -132,6 +200,7 @@ export class IsolatePool {
     }
     // Checked now, for a pool that would fail at its first run.
     poolWorkerData(options);
+    checkObserver(options.observer);
     this.maxRuns = options.maxRuns ?? DEFAULT_MAX_RUNS;
     this.idleMs = options.idleMs ?? DEFAULT_IDLE_MS;
     this.setupAllowance = options.setupAllowance ?? DEFAULT_SETUP_ALLOWANCE;
@@ -156,6 +225,7 @@ export class IsolatePool {
         () =>
           this.settle(slot, {
             error: new Error(`The script worker did not answer within ${workerLimit}ms`),
+            reason: 'timeout',
           }),
         workerLimit,
       );
@@ -178,7 +248,8 @@ export class IsolatePool {
     for (const waiter of this.waiting.splice(0)) {
       waiter.reject(closed);
     }
-    await Promise.all([...this.slots].map((slot) => this.settle(slot, { error: closed })));
+    this.reportState();
+    await Promise.all([...this.slots].map((slot) => this.settle(slot, { error: closed, reason: 'closed' })));
   }
 
   /** Starts a worker of the pool. */
@@ -191,12 +262,26 @@ export class IsolatePool {
     if (slot) {
       clearTimeout(slot.idleTimer);
       slot.worker.ref();
+      this.reportState();
       return slot;
     }
     if (this.slots.size < this.size) {
-      return this.start();
+      const started = this.start();
+      this.reportState();
+      return started;
     }
-    return new Promise((resolve, reject) => this.waiting.push({ resolve, reject }));
+    const begun = Date.now();
+    const waited = new Promise<Slot>((resolve, reject) =>
+      this.waiting.push({
+        resolve: (slot) => {
+          this.observe((observer) => observer.waited?.(Date.now() - begun));
+          resolve(slot);
+        },
+        reject,
+      }),
+    );
+    this.reportState();
+    return waited;
   }
 
   private start(): Slot {
@@ -210,21 +295,22 @@ export class IsolatePool {
         return;
       }
       if (message.type === 'result') {
-        this.settle(slot, { data: message.data }, message.pending === 0 && slot.runs < this.maxRuns);
+        const pending = message.pending !== 0;
+        this.settle(slot, { data: message.data, reason: pending ? 'pending' : 'max_runs' }, !pending && slot.runs < this.maxRuns);
       } else if (message.type === 'error') {
         // The worker ended its run and sent this last: it can close by itself.
-        this.settle(slot, { error: new Error(message.message) }, false, true);
+        this.settle(slot, { error: new Error(message.message), reason: message.timedOut ? 'timeout' : 'error' }, false, true);
       } else if (message.type === 'console') {
         run.onConsole(message.level, message.data);
       }
     });
-    worker.on('error', (error) => this.settle(slot, { error }));
-    worker.on('exit', () => this.settle(slot, { error: new Error('Worker exited before sending a response') }));
+    worker.on('error', (error) => this.settle(slot, { error, reason: 'crash' }));
+    worker.on('exit', () => this.settle(slot, { error: new Error('Worker exited before sending a response'), reason: 'crash' }));
     return slot;
   }
 
   /** Ends the slot's run, if it has one, then keeps the worker or retires it. */
-  private settle(slot: Slot, outcome: { data?: unknown; error?: Error }, keep = false, ended = false): Promise<unknown> | void {
+  private settle(slot: Slot, outcome: Outcome, keep = false, ended = false): Promise<unknown> | void {
     const run = slot.current;
     slot.current = undefined;
     if (run) {
@@ -239,22 +325,24 @@ export class IsolatePool {
       return;
     }
     // A worker with no run in hand, or whose run ended, is asked to close; one in the middle of a run is terminated.
-    return keep ? this.release(slot) : this.retire(slot, ended || !run || !outcome.error);
+    return keep ? this.release(slot) : this.retire(slot, outcome.reason ?? 'crash', ended || !run || !outcome.error);
   }
 
   private release(slot: Slot): void {
     const waiter = this.waiting.shift();
     if (waiter) {
       waiter.resolve(slot);
+      this.reportState();
       return;
     }
     slot.worker.unref();
-    slot.idleTimer = setTimeout(() => this.retire(slot), this.idleMs);
+    slot.idleTimer = setTimeout(() => this.retire(slot, 'idle'), this.idleMs);
     slot.idleTimer.unref();
     this.idle.push(slot);
+    this.reportState();
   }
 
-  private retire(slot: Slot, graceful = false): Promise<number> {
+  private retire(slot: Slot, reason: RetireReason, graceful = false): Promise<number> {
     clearTimeout(slot.idleTimer);
     this.slots.delete(slot);
     const index = this.idle.indexOf(slot);
@@ -273,7 +361,27 @@ export class IsolatePool {
         }
       }
     }
+    this.observe((observer) => observer.retired?.(reason));
+    this.reportState();
     return graceful ? this.endByItself(slot) : slot.worker.terminate();
+  }
+
+  private reportState(): void {
+    this.observe((observer) =>
+      observer.state?.({ busy: this.slots.size - this.idle.length, idle: this.idle.length, waiting: this.waiting.length }),
+    );
+  }
+
+  /** Calls the observer; what it throws is not the pool's to handle, and no run is to feel it. */
+  private observe(call: (observer: PoolObserver) => void): void {
+    if (!this.options.observer) {
+      return;
+    }
+    try {
+      call(this.options.observer);
+    } catch {
+      // Ignored.
+    }
   }
 
   /**

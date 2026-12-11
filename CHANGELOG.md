@@ -7,6 +7,14 @@ the threat model is a minor version.
 ## [Unreleased]
 
 - A package library's module keys use `/` on every platform, so `commonJsLibrary` loads its files on Windows.
+- `egress.allowRanges`: ranges of addresses (`[address, prefix, family]`, as `ranges`) that scripts may reach although a
+  blocked range holds them, checked on the address a name resolves to, on every hop. A value that is not an array of
+  well-formed ranges is refused when the pool is made.
+- `IsolatePool`'s `observer` option, with the `PoolObserver`, `PoolState` and `RetireReason` types: `retired(reason)`
+  when a worker is retired (`pending`, `error`, `timeout`, `crash`, `max_runs`, `idle` or `closed`), `waited(ms)` for how
+  long a run that found every worker busy waited, and `state({ busy, idle, waiting })` when the counts change. An
+  observer that throws is ignored; one that is not an object, or a member that is not a function, is refused when the
+  pool is made.
 
 ## [0.1.0]
 
