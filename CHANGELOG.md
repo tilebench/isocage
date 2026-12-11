@@ -6,6 +6,8 @@ the threat model is a minor version.
 
 ## [Unreleased]
 
+## [0.2.0]
+
 - `egress.allowRanges`: ranges of addresses (`[address, prefix, family]`, as `ranges`) that scripts may reach although a
   blocked range holds them, checked on the address a name resolves to, on every hop. A value that is not an array of
   well-formed ranges is refused when the pool is made.

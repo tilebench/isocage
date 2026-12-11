@@ -30,7 +30,8 @@ jobs:
   publish:
     needs: test
     runs-on: ubuntu-latest
-    # The protected environment: a maintainer must approve the job.
+    # The npm environment: only v* tags may deploy to it, and npm trusts this job's identity. No GitHub approval:
+    # the gate is the maintainer's approval of the staged version on npmjs.com, below.
     environment: npm
     permissions:
       contents: read
