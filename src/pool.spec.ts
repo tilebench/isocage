@@ -308,7 +308,7 @@ describe('isocage: IsolatePool', () => {
         () =>
           new Worker(
             `const { parentPort } = require('worker_threads');
-             parentPort.on('message', (m) => m.type === 'run' && parentPort.postMessage({ type: 'result', runId: m.runId, data: {}, pending: 0 }));`,
+             parentPort.on('message', (m) => m.type === 'run' && parentPort.postMessage({ type: 'result', runId: m.runId, text: '{}', pending: 0 }));`,
             { eval: true },
           ),
       );

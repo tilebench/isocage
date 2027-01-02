@@ -13,6 +13,7 @@ import {
   DEFAULT_SETUP_ALLOWANCE,
 } from './defaults';
 import { IsolateLibrary, librariesSource } from './libraries';
+import { wholeTimeout } from './timeout';
 
 /** A script's HTTP client, made in the worker: off unless given. */
 export interface EgressOptions {
@@ -22,6 +23,8 @@ export interface EgressOptions {
   allow?: readonly string[];
   /** Ranges it may reach although a range blocks them: an address in one is let through, whatever else blocks it. */
   allowRanges?: readonly AddressRange[];
+  /** How many bytes an answer may have, unpacked; 16 MiB when not given. */
+  maxResponseBytes?: number;
   /** The name a script requires it by: an axios-like client (`get`, `post`, `request`...). */
   module?: string;
 }
@@ -54,7 +57,8 @@ export interface PoolState {
 
 /**
  * What a pool reports to whoever watches it, so that a host can count it with the metrics library it uses. Every
- * method is optional and is called synchronously; one that throws is ignored, and never reaches a run.
+ * method is optional and is called synchronously; one that throws, or gives a promise that is refused, is ignored, and never
+ * reaches a run.
  */
 export interface PoolObserver {
   /** A worker was retired, for `reason`. */
@@ -63,6 +67,13 @@ export interface PoolObserver {
   waited?(ms: number): void;
   /** The counts changed. */
   state?(state: PoolState): void;
+  /**
+   * How many retired workers have not ended although they were terminated, when that changes. Most are in a built-in
+   * that V8 cannot interrupt, and hold a processor until it is done; one terminated in the middle of its own work can
+   * stay for good, doing nothing. Each keeps the process from exiting. They are not among the counts of `state`:
+   * another worker has each one's place.
+   */
+  stuck?(workers: number): void;
 }
 
 export interface PoolOptions extends WorkerOptions {
@@ -82,7 +93,7 @@ export interface PoolOptions extends WorkerOptions {
 
 export interface RunOptions {
   timeout: number;
-  /** A script's `console.log` and the like: `log`, `info`, `warn` or `error`, and its arguments copied. */
+  /** A script's `console.log` and the like: `log`, `info`, `warn` or `error`, and its arguments copied. A throw is ignored. */
   onConsole?: (level: string, data: unknown[]) => void;
   /** Plain data handed to the host module's `beforeRun` before the script runs. */
   data?: unknown;
@@ -96,6 +107,10 @@ export function poolWorkerData(options: WorkerOptions = {}): Record<string, unkn
   }
   if (egress && egress.allowRanges !== undefined) {
     checkRanges(egress.allowRanges);
+  }
+  const most = egress?.maxResponseBytes;
+  if (most !== undefined && (!Number.isSafeInteger(most) || most < 1)) {
+    throw new RangeError(`egress.maxResponseBytes must be a whole number of at least 1, not ${String(most)}`);
   }
   const names = new Set<string>();
   for (const { name } of options.libraries ?? []) {
@@ -115,6 +130,7 @@ export function poolWorkerData(options: WorkerOptions = {}): Record<string, unkn
         allow: egress.allow ?? [],
         allowRanges: egress.allowRanges ?? [],
         module: egress.module ?? 'axios',
+        maxResponseBytes: egress.maxResponseBytes,
       },
     },
   };
@@ -138,7 +154,7 @@ function checkRanges(ranges: unknown): void {
   }
 }
 
-/** An observer is an object whose `retired`, `waited` and `state`, when given, are functions. */
+/** An observer is an object whose `retired`, `waited`, `state` and `stuck`, when given, are functions. */
 function checkObserver(observer: unknown): void {
   if (observer === undefined) {
     return;
@@ -146,13 +162,28 @@ function checkObserver(observer: unknown): void {
   if (typeof observer !== 'object' || observer === null || Array.isArray(observer)) {
     throw new TypeError('The pool\'s observer must be an object');
   }
-  for (const name of ['retired', 'waited', 'state']) {
+  for (const name of ['retired', 'waited', 'state', 'stuck']) {
     const member = (observer as Record<string, unknown>)[name];
     if (member !== undefined && typeof member !== 'function') {
       throw new TypeError(`The observer's ${name} must be a function`);
     }
   }
 }
+
+/** Calls what the caller gave; what it throws, or the promise it gives is refused with, is not the pool's to handle. */
+function unheard(call: () => unknown): void {
+  try {
+    const given = call() as PromiseLike<unknown> | undefined;
+    if (typeof given?.then === 'function') {
+      given.then(undefined, () => undefined);
+    }
+  } catch {
+    // Ignored.
+  }
+}
+
+/** What a worker that ends itself after its grace has to do so. */
+const END_MS = 250;
 
 interface CurrentRun {
   runId: number;
@@ -192,6 +223,7 @@ export class IsolatePool {
   private readonly idle: Slot[] = [];
   private readonly waiting: Waiter[] = [];
   private lastRunId = 0;
+  private stuck = 0;
 
   constructor(private readonly options: PoolOptions = {}) {
     this.size = options.size ?? DEFAULT_POOL_SIZE;
@@ -209,18 +241,20 @@ export class IsolatePool {
 
   /**
    * Runs `script` as the body of an async function, with each of `context`'s entries (plain data) as a global, and
-   * resolves to what the script left in those names; rejects with its error, or when it runs past `timeout`.
+   * resolves to what the script left in those names; rejects with its error, or when it runs past `timeout`. A script in
+   * a built-in that V8 cannot interrupt is rejected then too, but goes on in its thread: see the README's threat model.
    */
   async run(script: string, context: Record<string, unknown>, options: RunOptions): Promise<unknown> {
     if (!Number.isFinite(options?.timeout) || options.timeout <= 0) {
       throw new RangeError(`A run's timeout must be a positive number of milliseconds, not ${String(options?.timeout)}`);
     }
+    const timeout = wholeTimeout(options.timeout);
     const slot = await this.checkout();
     return new Promise((resolve, reject) => {
       const runId = ++this.lastRunId;
       // The worker stops the script at `timeout`, counted once it has set its host up; this is for a worker that
       // never answers. It counts from here, not from when the run began to wait.
-      const workerLimit = options.timeout + this.setupAllowance;
+      const workerLimit = wholeTimeout(timeout + this.setupAllowance);
       const killTimer = setTimeout(
         () =>
           this.settle(slot, {
@@ -237,12 +271,12 @@ export class IsolatePool {
         script,
         context,
         data: options.data,
-        timeout: options.timeout,
+        timeout,
       });
     });
   }
 
-  /** Closes every worker; a run in hand or waiting is refused. */
+  /** Closes every worker; a run in hand or waiting is refused. Does not wait for a worker that is stuck. */
   async close(): Promise<void> {
     const closed = new Error('The script workers were closed');
     for (const waiter of this.waiting.splice(0)) {
@@ -296,12 +330,16 @@ export class IsolatePool {
       }
       if (message.type === 'result') {
         const pending = message.pending !== 0;
-        this.settle(slot, { data: message.data, reason: pending ? 'pending' : 'max_runs' }, !pending && slot.runs < this.maxRuns);
+        this.settle(slot, { data: JSON.parse(message.text), reason: pending ? 'pending' : 'max_runs' }, !pending && slot.runs < this.maxRuns);
       } else if (message.type === 'error') {
         // The worker ended its run and sent this last: it can close by itself.
         this.settle(slot, { error: new Error(message.message), reason: message.timedOut ? 'timeout' : 'error' }, false, true);
       } else if (message.type === 'console') {
-        run.onConsole(message.level, message.data);
+        // What the caller does with a line is not the run's: a throw is ignored, as an observer's is.
+        unheard(() => run.onConsole(message.level, message.data));
+        if (message.wait) {
+          worker.postMessage({ type: 'taken' });
+        }
       }
     });
     worker.on('error', (error) => this.settle(slot, { error, reason: 'crash' }));
@@ -324,8 +362,8 @@ export class IsolatePool {
     if (!this.slots.has(slot)) {
       return;
     }
-    // A worker with no run in hand, or whose run ended, is asked to close; one in the middle of a run is terminated.
-    return keep ? this.release(slot) : this.retire(slot, outcome.reason ?? 'crash', ended || !run || !outcome.error);
+    // A worker is asked to close, and stops a script it has in hand; one that did not answer in its time is terminated.
+    return keep ? this.release(slot) : this.retire(slot, outcome.reason ?? 'crash', ended || !run || !outcome.error || outcome.reason === 'closed');
   }
 
   private release(slot: Slot): void {
@@ -342,7 +380,7 @@ export class IsolatePool {
     this.reportState();
   }
 
-  private retire(slot: Slot, reason: RetireReason, graceful = false): Promise<number> {
+  private retire(slot: Slot, reason: RetireReason, graceful = false): Promise<unknown> {
     clearTimeout(slot.idleTimer);
     this.slots.delete(slot);
     const index = this.idle.indexOf(slot);
@@ -363,7 +401,7 @@ export class IsolatePool {
     }
     this.observe((observer) => observer.retired?.(reason));
     this.reportState();
-    return graceful ? this.endByItself(slot) : slot.worker.terminate();
+    return graceful ? this.endByItself(slot) : this.terminate(slot.worker);
   }
 
   private reportState(): void {
@@ -373,15 +411,12 @@ export class IsolatePool {
   }
 
   /** Calls the observer; what it throws is not the pool's to handle, and no run is to feel it. */
-  private observe(call: (observer: PoolObserver) => void): void {
+  private observe(call: (observer: PoolObserver) => unknown): void {
     if (!this.options.observer) {
       return;
     }
-    try {
-      call(this.options.observer);
-    } catch {
-      // Ignored.
-    }
+    const { observer } = this.options;
+    unheard(() => call(observer));
   }
 
   /**
@@ -389,18 +424,38 @@ export class IsolatePool {
    * while isolated-vm still had handles in it, or an isolate's thread still to wake it, aborted the whole process
    * (a failed assertion in isolated-vm's own code, or a fault in `uv_async_send`).
    */
-  private endByItself(slot: Slot): Promise<number> {
+  private endByItself(slot: Slot): Promise<unknown> {
     const { worker } = slot;
     if (worker.threadId < 0) {
       return Promise.resolve(0);
     }
     return new Promise((resolve) => {
-      const fallback = setTimeout(() => resolve(worker.terminate()), this.closeGraceMs);
+      const fallback = setTimeout(() => resolve(this.terminate(worker)), this.closeGraceMs + END_MS);
       worker.once('exit', (code) => {
         clearTimeout(fallback);
         resolve(code);
       });
-      worker.postMessage({ type: 'close' });
+      worker.postMessage({ type: 'close', grace: this.closeGraceMs });
     });
+  }
+
+  /** Terminates the worker. One that has not ended within `closeGraceMs` is waited for no longer, and counted as stuck. */
+  private async terminate(worker: Worker): Promise<void> {
+    const ended = worker.terminate().then(() => true);
+    let giveUp: NodeJS.Timeout | undefined;
+    const grace = new Promise<boolean>((resolve) => {
+      giveUp = setTimeout(() => resolve(false), this.closeGraceMs);
+    });
+    const inTime = await Promise.race([ended, grace]);
+    clearTimeout(giveUp);
+    if (!inTime) {
+      this.countStuck(1);
+      void ended.then(() => this.countStuck(-1));
+    }
+  }
+
+  private countStuck(change: 1 | -1): void {
+    this.stuck += change;
+    this.observe((observer) => observer.stuck?.(this.stuck));
   }
 }

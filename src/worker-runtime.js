@@ -24,6 +24,7 @@ const dns = require('dns');
 const http = require('http');
 const https = require('https');
 const net = require('net');
+const { OUTGOING } = require('./outgoing.js');
 
 /** What the pool gave this worker: `{ libraries, memoryLimit, egress }`. */
 const options = workerData?.isocage ?? {};
@@ -156,11 +157,55 @@ function guardedAgents(isInternal, exempt) {
 }
 
 const MAX_REDIRECTS = 5;
+/** More than these would keep this thread busy past any timeout: axios goes over the others for each. */
+const MAX_HEADERS = 1000;
+const MAX_FIELDS = 10000;
+/** How long an address with its parameters, or all the headers, may be: far more than servers take. */
+const MAX_HEAD_LENGTH = 2 ** 20;
+const MAX_FORM_LENGTH = 2 ** 24;
+/** How large an answer may be, unless the pool says otherwise. */
+const MAX_RESPONSE_BYTES = 2 ** 24;
+
+/**
+ * Refuses `value` when it holds more than `most` entries, those of what it holds included, or when they are longer
+ * than `longest` as axios writes them: each with the names of all it is in.
+ */
+function checkEntries(what, value, most, longest) {
+  let count = 0;
+  let length = 0;
+  const visit = (held, path) => {
+    if (held === null || typeof held !== 'object' || held instanceof Uint8Array || held instanceof Date) {
+      length += path + (held instanceof Uint8Array || typeof held === 'string' ? held.length : 24);
+      if (length > longest) {
+        throw new Error(`The ${what} of a script's HTTP call may be ${longest} characters long at most`);
+      }
+      return;
+    }
+    for (const key in held) {
+      if (++count > most) {
+        throw new Error(`A script's HTTP call may have ${most} ${what} at most`);
+      }
+      visit(held[key], path + key.length + 2);
+    }
+  };
+  visit(value, 0);
+}
+
+/** Of the parts of a call, axios takes the longest for these. A body sent as JSON or as bytes is not among them. */
+function checkParts({ method, url, baseURL, auth, headers, params, data }) {
+  checkEntries('address', { method, url, baseURL, auth }, 20, MAX_HEAD_LENGTH);
+  // Given as text, a header is a line.
+  checkEntries('headers', typeof headers === 'string' ? headers.split('\n', MAX_HEADERS + 1) : headers, MAX_HEADERS, MAX_HEAD_LENGTH);
+  checkEntries('parameters', params, MAX_FIELDS, MAX_HEAD_LENGTH);
+  if (/form-(data|urlencoded)/i.test(JSON.stringify(headers))) {
+    checkEntries('form fields', data, MAX_FIELDS, MAX_FORM_LENGTH);
+  }
+}
 
 /** What crosses into the isolate: data, with bytes as bytes. */
 function toIsolate(value) {
-  if (value === undefined) {
-    return undefined;
+  if (value === undefined || typeof value === 'string') {
+    return value;
   }
   if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
     return new Uint8Array(value);
@@ -224,12 +269,15 @@ async function httpRequest(config, isInternal = isInternalAddress, runLimit = 10
     auth,
     timeout: Math.min(Number(timeout) || runLimit, runLimit),
     responseType: ['arraybuffer', 'text'].includes(responseType) ? responseType : 'json',
-    maxRedirects: Math.min(maxRedirects ?? MAX_REDIRECTS, MAX_REDIRECTS),
+    maxRedirects: Number.isInteger(maxRedirects) ? Math.min(Math.max(maxRedirects, 0), MAX_REDIRECTS) : MAX_REDIRECTS,
+    // Of the answer as it is once it is unpacked.
+    maxContentLength: options.egress?.maxResponseBytes ?? MAX_RESPONSE_BYTES,
     proxy: false,
     lookup: guardedLookup(isInternal),
     beforeRedirect: (options) => checkLiteralHost(options.hostname, isInternal),
   };
   try {
+    checkParts(request);
     const target = new URL(axios.getUri(request));
     if (!['http:', 'https:'].includes(target.protocol)) {
       throw new Error(`A script may call http and https addresses only, not ${target.protocol}`);
@@ -247,20 +295,82 @@ async function httpRequest(config, isInternal = isInternalAddress, runLimit = 10
   }
 }
 
-/** For a worker started without `workerData.isocage`: an unknown name is still "Cannot find module". */
+/** For a worker started without `workerData.isocage`: isolated-vm's own default, and an unknown name is still "Cannot find module". */
+const DEFAULT_MEMORY_MB = 128;
 const NO_LIBRARIES = `globalThis.__library = (name) => { throw new Error('Cannot find module ' + name); };`;
+
+/** How many calls to the host and timers a script can have waiting for an answer. */
+const MOST_WAITING = 10000;
+
+/** How much of a log, a line counted as a kilobyte and its data, goes to the owner before it must have taken it. */
+const LOG_IN_A_TURN = 2 ** 20;
 
 /**
  * Inside the isolate: `require` of the host's modules, of the HTTP client and
- * of the libraries, `console`, and timers, as stubs that call out.
+ * of the libraries, `console`, and timers, as stubs that call out. Its value
+ * is the function that reads what the script left in the names it was given.
+ *
+ * What is used once the script runs is taken before it, as it may change any
+ * built-in. Options have no prototype, so that nothing is read from one the
+ * script changed. What a script hands over goes by `outgoing.js`: as plain
+ * data, built again and counted in here. More than the isolate's memory holds
+ * is refused: in the arguments of all the calls that wait together, in a line
+ * of the log, and in what the script left in its names.
  */
-const SCRIPT_GLOBALS = `
+const scriptGlobals = (memoryLimit) => `
 (function () {
+  'use strict';
   // Kept here: the globals they came in by are deleted below.
   const [modules, hostCall, httpModule, httpCall, consoleCall, sleep] = [__hostModules, __host, __httpModule, __http, __console, __sleep];
-  const call = (reference, args) =>
-    reference.apply(undefined, args, { arguments: { copy: true }, result: { promise: true, copy: true } });
-  const loaded = {};
+  const { plain, sizeOfJson, wordsOf } = ${OUTGOING};
+  const root = globalThis;
+  const { create, defineProperty: define, hasOwn, keys: keysOf, setPrototypeOf } = Object;
+  const { parse, stringify } = JSON;
+  const [TooLarge, Text, Numeric, Failure] = [RangeError, String, Number, Error];
+  const refused = Promise.reject.bind(Promise);
+  const answers = new BigInt64Array(__answers, 0, 2);
+  const taken = new Int32Array(__answers, 16, 1);
+  const { load, wait } = Atomics;
+  const { apply } = Reflect;
+  const { then } = Promise.prototype;
+  const { add: putInSet, delete: takeFromSet } = Set.prototype;
+  const isInstance = Function.prototype[Symbol.hasInstance];
+  const COPY = { __proto__: null, copy: true };
+  const CALL = { __proto__: null, arguments: COPY, result: { __proto__: null, promise: true, copy: true } };
+  const TELL = { __proto__: null, arguments: COPY };
+  const WAIT = { __proto__: null, result: { __proto__: null, promise: true } };
+  const MOST = ${memoryLimit * 2 ** 20};
+  /** A property of \`held\` itself: what it lacks is read from no prototype. */
+  const ownOf = (held, name) => (hasOwn(held, name) ? held[name] : undefined);
+  // Calls and timers still to be answered, and the size of their arguments: a script that makes them without end, waiting
+  // for none, would fill the host's side with them faster than it gets to its clock. The host's side counts what it has
+  // answered where both can read it: a \`then\` here on each answer would count too, but made a worker that is terminated
+  // in a call far likelier to hang.
+  let [made, sent, answeredSize] = [0, 0, 0];
+  const waited = (start, args) => {
+    if (made - Numeric(load(answers, 0)) >= ${MOST_WAITING}) throw new TooLarge('A script may have ${MOST_WAITING} calls and timers waiting at once');
+    answeredSize = Numeric(load(answers, 1));
+    // This call's own: reading its arguments can run code that makes another.
+    let taken = 0;
+    let tooMuch = false;
+    const take = (size) => {
+      taken += size;
+      sent += size;
+      tooMuch = sent - answeredSize > MOST;
+      if (tooMuch) throw new TooLarge('The arguments of calls are more than the script has memory for');
+    };
+    try {
+      const copied = plain(args, take, false);
+      const answer = start(taken, copied);
+      made++;
+      return answer;
+    } catch (error) {
+      sent -= taken;
+      if (tooMuch) throw error;
+      return refused(error);
+    }
+  };
+  const loaded = create(null);
   for (const [name, functions] of Object.entries(modules)) {
     const stubs = {};
     for (const path of functions) {
@@ -269,63 +379,135 @@ const SCRIPT_GLOBALS = `
       for (const key of keys.slice(0, -1)) {
         parent = parent[key] ??= {};
       }
-      parent[keys[keys.length - 1]] = (...args) => call(hostCall, [name, path, args]);
+      parent[keys[keys.length - 1]] = (...args) => waited((size, copied) => hostCall.apply(undefined, [size, name, path, copied], CALL), args);
     }
     loaded[name] = stubs;
   }
   if (httpModule) {
     const request = (config) =>
-      call(httpCall, [config]).then(({ response, error }) => {
-        if (error) {
-          const thrown = new Error(error.message);
-          thrown.code = error.code;
-          thrown.response = error.response;
+      apply(then, waited((size, copied) => httpCall.apply(undefined, [size, copied], CALL), config), [
+        (answer) => {
+          const error = ownOf(answer, 'error');
+          if (!error) return ownOf(answer, 'response');
+          const thrown = new Failure(ownOf(error, 'message'));
+          for (let i = 0; i < 2; i++) {
+            const name = i ? 'response' : 'code';
+            define(thrown, name, { __proto__: null, value: ownOf(error, name), writable: true, enumerable: true, configurable: true });
+          }
           throw thrown;
-        }
-        return response;
-      });
+        },
+      ]);
+    // The config a script gave, with what its call said besides.
+    const withParts = (config, parts) => {
+      const all = setPrototypeOf({}, null);
+      for (let i = 0; i < 2; i++) {
+        const from = i ? parts : config;
+        const names = from === undefined || from === null ? [] : keysOf(from);
+        for (let j = 0; j < names.length; j++) all[names[j]] = from[names[j]];
+      }
+      return all;
+    };
     const axios = (urlOrConfig, config) =>
-      typeof urlOrConfig === 'string' ? request({ ...config, url: urlOrConfig }) : request(urlOrConfig);
+      typeof urlOrConfig === 'string' ? request(withParts(config, { url: urlOrConfig })) : request(urlOrConfig);
     axios.request = request;
     for (const method of ['get', 'delete', 'head', 'options']) {
-      axios[method] = (url, config) => request({ ...config, method, url });
+      axios[method] = (url, config) => request(withParts(config, { method, url }));
     }
     for (const method of ['post', 'put', 'patch']) {
-      axios[method] = (url, data, config) => request({ ...config, method, url, data });
+      axios[method] = (url, data, config) => request(withParts(config, { method, url, data }));
     }
     axios.default = axios;
     loaded[httpModule] = axios;
   }
-  globalThis.require = (name) => (Object.hasOwn(loaded, name) ? loaded[name] : __library(name));
+  const library = __library;
+  root.require = (name) => (hasOwn(loaded, name) ? loaded[name] : library(name));
+  let [untaken, turns] = [0, 0];
+  const tooLong = () => {
+    throw new TooLarge('A line of the log is more than the script has memory for');
+  };
   const clone = (arg) => {
-    if (arg instanceof Error) return arg.toString();
+    if (typeof arg === 'string') return arg;
+    if (apply(isInstance, Failure, [arg])) return Text(arg.toString());
+    let text;
     try {
-      return JSON.parse(JSON.stringify(arg)) ?? String(arg);
+      text = stringify(arg);
     } catch {
-      return String(arg);
+      return Text(arg);
     }
+    if (text === undefined) return Text(arg);
+    if (sizeOfJson(text, MOST) > MOST) tooLong();
+    return parse(text) ?? Text(arg);
   };
   // Timers, as Node gave them; the callback runs in here.
   const cleared = new Set();
   let lastTimer = 0;
-  globalThis.setTimeout = (callback, ms, ...args) => {
+  root.setTimeout = (callback, ms, ...args) => {
     const id = ++lastTimer;
-    sleep.apply(undefined, [Number(ms) || 0], { result: { promise: true } }).then(() => {
-      if (!cleared.delete(id)) callback(...args);
-    });
+    apply(then, waited((size, copied) => sleep.apply(undefined, [size, copied], WAIT), Numeric(ms) || 0), [
+      () => {
+        if (!apply(takeFromSet, cleared, [id])) apply(callback, undefined, args);
+      },
+    ]);
     return id;
   };
-  globalThis.clearTimeout = (id) => {
-    if (id) cleared.add(id);
+  root.clearTimeout = (id) => {
+    if (id) apply(putInSet, cleared, [id]);
   };
-  globalThis.console = {};
+  root.console = {};
   for (const level of ['log', 'info', 'warn', 'error']) {
-    globalThis.console[level] = (...args) =>
-      consoleCall.applyIgnored(undefined, [level, args.map(clone)], { arguments: { copy: true } });
+    root.console[level] = (...args) => {
+      let size = 0;
+      const take = (more) => {
+        size += more;
+        if (size > MOST) tooLong();
+      };
+      const data = setPrototypeOf([], null);
+      for (let i = 0; i < args.length; i++) data[i] = plain(clone(args[i]), take, false);
+      // A script that logs without end fills no queue: it waits until this side has each line, and now and then until the
+      // owner has taken them, who can be slower than the script is.
+      untaken += 1024 + size;
+      const full = untaken >= ${LOG_IN_A_TURN};
+      consoleCall.applySync(undefined, [level, data, full], TELL);
+      if (full) {
+        untaken = 0;
+        wait(taken, 0, turns++);
+      }
+    };
   }
-  for (const name of ['__hostModules', '__host', '__httpModule', '__http', '__console', '__sleep']) {
-    delete globalThis[name];
+  for (const name of ['__answers', '__hostModules', '__host', '__httpModule', '__http', '__console', '__sleep']) {
+    delete root[name];
   }
+  // An error as it leaves: isolated-vm would read one of the script's itself, whatever its words are and however long.
+  const NO_ERROR = 'An object was thrown from supplied code within isolated-vm, but that object was not an instance of \`Error\`.';
+  const worded = (error) => {
+    if (error === null || (typeof error !== 'object' && typeof error !== 'function')) {
+      if (typeof error === 'symbol') return new Failure(NO_ERROR);
+      return typeof error === 'string' ? wordsOf({ __proto__: null, message: error }).message : error;
+    }
+    const { message, stack } = wordsOf(error);
+    return define(new Failure(message ?? (stack === undefined ? NO_ERROR : '')), 'stack', { __proto__: null, value: stack ?? '' });
+  };
+  // An async function gives a promise of V8's own, and nothing of the script's, whatever it made of the built-ins. What the
+  // script throws goes as it is, for isolated-vm to read: a \`catch\` here runs as a worker that was terminated in a host
+  // call ends, and then half of them never did.
+  root.__begin = async (script) => {
+    delete root.__begin;
+    await script();
+  };
+  return (names) => {
+    try {
+      let text = '';
+      for (let i = 0; i < names.length; i++) {
+        // One by one: of an object with them all, a name \`toJSON\` would be its method.
+        const left = stringify(root[names[i]]);
+        if (left !== undefined) text += (text && ',') + stringify(names[i]) + ':' + left;
+      }
+      if (sizeOfJson(text, MOST) > MOST) throw new TooLarge('What the script left is more than it has memory for');
+      return '{' + text + '}';
+    } catch (error) {
+      throw worded(error);
+    }
+  };
 })();
 `;
 
@@ -344,7 +526,10 @@ function callHost(modules, name, path, args) {
 }
 
 /** The run this worker has in hand, if any. */
-const runs = { active: undefined };
+const runs = { active: undefined, stop: undefined, taken: undefined };
+
+/** The host calls and HTTP calls that are open, and what to do when none is. */
+const calls = { open: 0, whenNone: undefined };
 
 /** A call this side makes for a script, counted in `counter.pending` until it settles. */
 async function counted(counter, start) {
@@ -365,7 +550,14 @@ async function hostCall(runId, counter, start) {
   if (runs.active !== runId) {
     throw new Error('The script has ended: its call was not made');
   }
-  return counted(counter, start);
+  calls.open++;
+  try {
+    return await counted(counter, start);
+  } finally {
+    if (--calls.open === 0) {
+      calls.whenNone?.();
+    }
+  }
 }
 
 /**
@@ -378,10 +570,27 @@ function isolateTimedOut(error, begun, timeout) {
   return error?.message === 'Script execution timed out.' && Date.now() - begun >= timeout;
 }
 
+/** How many answers a script is sent before it must take them in; one to a call with a megabyte of arguments counts as two. */
+const ANSWERS_IN_A_TURN = 100;
+
+/** What a host does as its last call ends has this long. */
+const LAST_TURNS_MS = 50;
+
+/** The most of an error's message that goes to the owner. */
+const MOST_WORDS = 2 ** 16 + 3;
+
+/** How long a script stopped at its timeout has to end, before its run is answered without it. */
+const STOP_GRACE_MS = 250;
+
 /**
  * One run: `{ runId, script, context, data, timeout }`. Every message it
  * sends carries the run's id, and its result says how many calls and timers
  * it left pending on this side.
+ *
+ * Whatever reads something of the script's does it in the isolate, before the
+ * deadline is cleared. A few built-ins of V8 cannot be interrupted: a script
+ * in one is not waited for, and the pool, which sees that this worker does not
+ * end, tells its observer.
  */
 async function run(ivm, host, shapes, { runId, script, context, data, timeout }) {
   runs.active = runId;
@@ -391,14 +600,32 @@ async function run(ivm, host, shapes, { runId, script, context, data, timeout })
   let deadline;
   let begun;
   let message;
-  try {
-    host.beforeRun?.(data);
+  let stopWaiting;
+  const unstoppable = new Promise((resolve, reject) => {
+    stopWaiting = () => {
+      timedOut = true;
+      reject(new Error('The script does not stop'));
+    };
+  });
+  let closed = false;
+  runs.stop = () => {
+    closed = true;
+    if (isolate && !isolate.isDisposed) {
+      isolate.dispose();
+    }
+    stopWaiting();
+  };
+  const work = async () => {
     isolate = new ivm.Isolate({ memoryLimit: options.memoryLimit });
     begun = Date.now();
     // A timeout on eval covers only what runs before the first await.
     deadline = setTimeout(() => {
-      timedOut = true;
-      isolate.dispose();
+      // Unless it is gone already, as when its memory was over.
+      if (!isolate.isDisposed) {
+        timedOut = true;
+        isolate.dispose();
+      }
+      deadline = setTimeout(stopWaiting, STOP_GRACE_MS);
     }, timeout);
     const vmContext = await isolate.createContext();
     const global = vmContext.global;
@@ -407,40 +634,80 @@ async function run(ivm, host, shapes, { runId, script, context, data, timeout })
         await global.set(name, new ivm.ExternalCopy(value).copyInto({ release: true }));
       }
     }
+    // How many of its calls and timers were answered, and the size of their arguments, which the script's side reads.
+    const shared = new SharedArrayBuffer(24);
+    const answers = new BigInt64Array(shared, 0, 2);
+    // How often the owner has taken the log that there was.
+    const taken = new Int32Array(shared, 16, 1);
+    runs.taken = () => {
+      Atomics.add(taken, 0, 1);
+      Atomics.notify(taken, 0);
+    };
+    // A script that runs on without waiting takes no answer in, and they would pile up: some go, and the rest once it has
+    // answered too, which it does between two of its turns.
+    let room = ANSWERS_IN_A_TURN;
+    let turn;
+    let readLeft;
+    const answering = async (size, answer) => {
+      try {
+        return await answer;
+      } finally {
+        while (room <= 0) {
+          turn ??= readLeft.apply(undefined, [[]], { arguments: { copy: true } }).finally(() => {
+            room = ANSWERS_IN_A_TURN;
+            turn = undefined;
+          });
+          await turn;
+        }
+        room -= 1 + size / 2 ** 20;
+        Atomics.add(answers, 1, BigInt(size));
+        Atomics.add(answers, 0, 1n);
+      }
+    };
+    await global.set('__answers', new ivm.ExternalCopy(shared).copyInto({ release: true }));
     await global.set('__hostModules', shapes.copyInto());
     await global.set(
       '__host',
-      new ivm.Reference((name, path, args) =>
-        hostCall(runId, counter, async () => toIsolate(await callHost(host.modules, name, path, toHost(args)))),
+      new ivm.Reference((size, name, path, args) =>
+        answering(size, hostCall(runId, counter, async () => toIsolate(await callHost(host.modules, name, path, toHost(args))))),
       ),
     );
     await global.set('__httpModule', options.egress?.module);
     await global.set(
       '__http',
-      new ivm.Reference((request) => hostCall(runId, counter, () => httpRequest(request, isInternalForScripts, timeout))),
+      new ivm.Reference((size, request) =>
+        answering(size, hostCall(runId, counter, () => httpRequest(request, isInternalForScripts, timeout))),
+      ),
     );
     await global.set(
       '__console',
-      new ivm.Reference((level, args) => parentPort.postMessage({ type: 'console', level, runId, data: args })),
+      new ivm.Reference((level, args, wait) => parentPort.postMessage({ type: 'console', level, runId, data: args, wait })),
     );
     await global.set(
       '__sleep',
-      new ivm.Reference((ms) => counted(counter, () => new Promise((resolve) => setTimeout(resolve, Math.min(ms, timeout))))),
+      new ivm.Reference((size, ms) =>
+        answering(size, counted(counter, () => new Promise((resolve) => setTimeout(resolve, Math.min(ms, timeout))))),
+      ),
     );
-    await vmContext.eval((options.libraries ?? NO_LIBRARIES) + SCRIPT_GLOBALS, { timeout });
-    await vmContext.eval(`(async () => {\n${script}\n})().then(() => undefined)`, { promise: true, timeout });
+    readLeft = await vmContext.eval((options.libraries ?? NO_LIBRARIES) + scriptGlobals(options.memoryLimit ?? DEFAULT_MEMORY_MB), {
+      timeout,
+      reference: true,
+    });
+    await vmContext.eval(`__begin(async () => {\n${script}\n})`, { promise: true, timeout });
     // What it left in the names it was given, as the caller reads them back.
-    const result = await vmContext.eval(
-      `JSON.stringify(Object.fromEntries(${JSON.stringify(Object.keys(context))}.map((name) => [name, globalThis[name]])))`,
-      { timeout },
-    );
-    message = { type: 'result', runId, data: JSON.parse(result) };
+    return readLeft.apply(undefined, [Object.keys(context)], { arguments: { copy: true }, timeout });
+  };
+  try {
+    host.beforeRun?.(data);
+    // As text: where it is read, parsing it holds that thread for half as long as taking in a copy of the data would.
+    message = { type: 'result', runId, text: await Promise.race([work(), unstoppable]) };
   } catch (error) {
     const timeoutReached = timedOut || isolateTimedOut(error, begun, timeout);
     message = {
       type: 'error',
       runId,
-      message: timeoutReached ? `Script execution timed out after ${timeout}ms` : error?.message ?? String(error),
+      // isolated-vm itself reads what a script throws: that is cut only here.
+      message: timeoutReached ? `Script execution timed out after ${timeout}ms` : String(error?.message ?? error).slice(0, MOST_WORDS),
       // The pool counts it as a timeout, not an error.
       timedOut: timeoutReached,
     };
@@ -453,6 +720,10 @@ async function run(ivm, host, shapes, { runId, script, context, data, timeout })
   // A call the script made last may reach this side only now.
   await new Promise((resolve) => setImmediate(resolve));
   runs.active = undefined;
+  runs.stop = undefined;
+  if (closed) {
+    return;
+  }
   parentPort.postMessage({ ...message, pending: counter.pending });
 }
 
@@ -517,13 +788,24 @@ function serve(setup = () => ({})) {
     Object.fromEntries(Object.entries(host.modules).map(([name, module]) => [name, module.functions])),
   );
   parentPort.on('message', (message) => {
-    if (message?.type === 'close') {
+    if (message?.type === 'taken') {
+      runs.taken?.();
+    } else if (message?.type === 'close') {
+      // A script in hand is stopped: a thread that ends with an isolate at work can hang, or abort the process.
+      runs.stop?.();
       // Nothing of isolated-vm is left in this thread's heap when it ends by
       // itself: a worker terminated with a handle of it still there, or an
       // isolate's thread still to wake it, aborted the whole process.
       host.release?.();
       shapes.release();
       parentPort.close();
+      // A call that is open is given its time: the host may be half through what it does. Nothing else keeps the thread.
+      const end = () => setTimeout(() => process.exit(), LAST_TURNS_MS).unref();
+      calls.whenNone = end;
+      if (calls.open === 0) {
+        end();
+      }
+      setTimeout(() => process.exit(), message.grace ?? 0).unref();
     } else if (message?.type === 'run') {
       run(ivm, host, shapes, message).catch((error) => {
         runs.active = undefined;
@@ -539,5 +821,5 @@ module.exports = {
   bareHost,
   isInternalAddress,
   // Not API: for isocage's own specs, and free to change in any release.
-  internals: { useInternalRanges, isInternalForScripts, httpRequest, runs, hostCall, checkModules },
+  internals: { useInternalRanges, isInternalForScripts, httpRequest, runs, hostCall, checkModules, scriptGlobals },
 };
