@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * isocage: untrusted JavaScript in isolated-vm. Expressions in a sandbox of one isolate, a fresh context each
+ * isocage: untrusted JavaScript in isolated-vm. Expressions in a fresh isolate each
  * (`createSandbox`); scripts on a pool of worker threads, a fresh isolate each, reaching the host only through the
  * functions a host module names and, when turned on, an HTTP client that refuses blocked addresses (`IsolatePool`).
  *

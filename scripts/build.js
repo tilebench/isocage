@@ -8,6 +8,6 @@ const root = join(__dirname, '..');
 rmSync(join(root, 'dist'), { recursive: true, force: true });
 execFileSync(process.execPath, [require.resolve('typescript/bin/tsc'), '-p', 'tsconfig.build.json'], { cwd: root, stdio: 'inherit' });
 mkdirSync(join(root, 'dist'), { recursive: true });
-for (const file of ['worker.js', 'worker-runtime.js']) {
+for (const file of ['outgoing.js', 'worker.js', 'worker-runtime.js']) {
   copyFileSync(join(root, 'src', file), join(root, 'dist', file));
 }

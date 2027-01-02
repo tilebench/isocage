@@ -23,5 +23,7 @@ supported until then.
 
 ## What isocage defends against, and what it does not
 
-See "Threat model" in [README.md](README.md). Bugs in isolated-vm or V8 themselves belong to those projects (report
+See "Threat model" in [README.md](README.md), and under it "What the limits do not hold": that a built-in function of V8
+outruns the timeout, or that a script's use of memory ends the process, is known and is not a flaw to report here. That a
+script outruns the timeout in any other way is one. Bugs in isolated-vm or V8 themselves belong to those projects (report
 them there, and tell us), and the escape suite in `src/*.spec.ts` grows with every report.
